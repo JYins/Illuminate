@@ -1,14 +1,17 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -135,6 +138,659 @@ namespace IlluminateApp
         public static extern bool DestroyIcon(IntPtr hIcon);
     }
 
+    // ================= AI QUOTA MODELS & FETCHERS =================
+    class QuotaSnapshot
+    {
+        public bool Success;
+        public string ProviderTitle;
+        public string ErrorMessage;
+        public double WeeklyRemainingPct = -1;
+        public DateTime? WeeklyResetUtc;
+        public double FiveHourRemainingPct = -1;
+        public DateTime? FiveHourResetUtc;
+        public double SecondaryWeeklyRemainingPct = -1; // e.g., Antigravity Claude/GPT weekly
+        public string SecondaryGroupLabel;
+    }
+
+    static class QuotaService
+    {
+        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        public static QuotaSnapshot FetchCodexQuota()
+        {
+            QuotaSnapshot snap = new QuotaSnapshot { ProviderTitle = "Codex" };
+            string codexPath = FindCodexExecutable();
+            if (string.IsNullOrEmpty(codexPath))
+            {
+                snap.ErrorMessage = "未检测到 Codex App / CLI";
+                return snap;
+            }
+
+            Process proc = null;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                if (codexPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                    codexPath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+                {
+                    psi.FileName = "cmd.exe";
+                    psi.Arguments = "/c \"\"" + codexPath + "\" app-server\"";
+                }
+                else
+                {
+                    psi.FileName = codexPath;
+                    psi.Arguments = "app-server";
+                }
+
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
+
+                proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    snap.ErrorMessage = "无法启动 Codex CLI";
+                    return snap;
+                }
+
+                // Drain stderr asynchronously so child never deadlocks
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { proc.StandardError.ReadToEnd(); } catch { }
+                });
+
+                string rateLimitJsonLine = null;
+                Exception readError = null;
+                ManualResetEvent doneEvt = new ManualResetEvent(false);
+
+                Thread readerThread = new Thread(() =>
+                {
+                    try
+                    {
+                        JavaScriptSerializer jss = new JavaScriptSerializer();
+                        bool initialized = false;
+                        string line;
+                        while ((line = proc.StandardOutput.ReadLine()) != null)
+                        {
+                            string trimmed = line.Trim();
+                            if (!trimmed.StartsWith("{")) continue;
+                            Dictionary<string, object> obj = null;
+                            try { obj = jss.DeserializeObject(trimmed) as Dictionary<string, object>; }
+                            catch { continue; }
+                            if (obj == null) continue;
+
+                            int msgId = GetInt(obj, "id", -1);
+                            if (msgId == 1 && !initialized)
+                            {
+                                initialized = true;
+                                try
+                                {
+                                    proc.StandardInput.WriteLine("{\"method\":\"initialized\",\"params\":{}}");
+                                    proc.StandardInput.WriteLine("{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}");
+                                    proc.StandardInput.Flush();
+                                }
+                                catch (Exception ex)
+                                {
+                                    readError = ex;
+                                    break;
+                                }
+                            }
+                            else if (msgId == 2)
+                            {
+                                rateLimitJsonLine = trimmed;
+                                break;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        readError = ex;
+                    }
+                    finally
+                    {
+                        try { doneEvt.Set(); } catch { }
+                    }
+                });
+                readerThread.IsBackground = true;
+                readerThread.Start();
+
+                // Kick off official Codex app-server JSON-RPC handshake
+                proc.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"illuminate\",\"version\":\"1.1.0\"}}}");
+                proc.StandardInput.Flush();
+
+                bool finished = doneEvt.WaitOne(12000);
+                try { proc.StandardInput.Close(); } catch { }
+                SafeKill(proc);
+                doneEvt.Dispose();
+
+                if (!finished)
+                {
+                    snap.ErrorMessage = "查询 Codex 额度超时";
+                    return snap;
+                }
+                if (readError != null || string.IsNullOrEmpty(rateLimitJsonLine))
+                {
+                    snap.ErrorMessage = "读取 Codex 额度失败（请确认已登录）";
+                    return snap;
+                }
+
+                ParseCodexResponse(rateLimitJsonLine, snap);
+            }
+            catch (Exception ex)
+            {
+                snap.ErrorMessage = "Codex 读取异常: " + ex.Message;
+            }
+            finally
+            {
+                SafeKill(proc);
+            }
+            return snap;
+        }
+
+        private static void ParseCodexResponse(string json, QuotaSnapshot snap)
+        {
+            JavaScriptSerializer jss = new JavaScriptSerializer();
+            Dictionary<string, object> root = jss.DeserializeObject(json) as Dictionary<string, object>;
+            if (root == null)
+            {
+                snap.ErrorMessage = "Codex 返回格式异常";
+                return;
+            }
+
+            if (root.ContainsKey("error") && root["error"] != null)
+            {
+                Dictionary<string, object> errObj = root["error"] as Dictionary<string, object>;
+                string msg = errObj != null ? GetString(errObj, "message") : "未登录或使用 API Key 模式";
+                snap.ErrorMessage = string.IsNullOrEmpty(msg) ? "Codex 未登录订阅账号" : msg;
+                return;
+            }
+
+            Dictionary<string, object> result = GetDict(root, "result");
+            if (result == null)
+            {
+                snap.ErrorMessage = "未获取到 Codex 额度数据";
+                return;
+            }
+
+            Dictionary<string, object> limits = GetDict(result, "rateLimits");
+            if (limits == null)
+            {
+                Dictionary<string, object> byId = GetDict(result, "rateLimitsByLimitId");
+                if (byId != null)
+                {
+                    limits = GetDict(byId, "codex");
+                    if (limits == null)
+                    {
+                        foreach (KeyValuePair<string, object> kv in byId)
+                        {
+                            limits = kv.Value as Dictionary<string, object>;
+                            if (limits != null) break;
+                        }
+                    }
+                }
+            }
+
+            if (limits == null)
+            {
+                snap.ErrorMessage = "当前账号无订阅额度信息";
+                return;
+            }
+
+            string plan = GetString(limits, "planType");
+            if (!string.IsNullOrEmpty(plan))
+            {
+                string prettyPlan = char.ToUpperInvariant(plan[0]) + (plan.Length > 1 ? plan.Substring(1) : "");
+                snap.ProviderTitle = "Codex (" + prettyPlan + ")";
+            }
+
+            Dictionary<string, object> primary = GetDict(limits, "primary");
+            Dictionary<string, object> secondary = GetDict(limits, "secondary");
+
+            Dictionary<string, object> weeklyBucket = null;
+            Dictionary<string, object> shortBucket = null;
+
+            AssignCodexBucket(primary, ref weeklyBucket, ref shortBucket);
+            AssignCodexBucket(secondary, ref weeklyBucket, ref shortBucket);
+
+            if (weeklyBucket == null) weeklyBucket = secondary ?? primary;
+            if (shortBucket == null && primary != weeklyBucket) shortBucket = primary;
+
+            if (weeklyBucket != null)
+            {
+                double used = GetDouble(weeklyBucket, "usedPercent", -1);
+                if (used >= 0)
+                    snap.WeeklyRemainingPct = ClampPct(100.0 - used);
+                long resetsAt = GetLong(weeklyBucket, "resetsAt", 0);
+                if (resetsAt > 0)
+                    snap.WeeklyResetUtc = UnixEpoch.AddSeconds(resetsAt);
+            }
+
+            if (shortBucket != null)
+            {
+                double used = GetDouble(shortBucket, "usedPercent", -1);
+                if (used >= 0)
+                    snap.FiveHourRemainingPct = ClampPct(100.0 - used);
+                long resetsAt = GetLong(shortBucket, "resetsAt", 0);
+                if (resetsAt > 0)
+                    snap.FiveHourResetUtc = UnixEpoch.AddSeconds(resetsAt);
+            }
+
+            if (snap.WeeklyRemainingPct >= 0 || snap.FiveHourRemainingPct >= 0)
+                snap.Success = true;
+            else
+                snap.ErrorMessage = "Codex 未返回有效额度数值";
+        }
+
+        private static void AssignCodexBucket(Dictionary<string, object> bucket, ref Dictionary<string, object> weekly, ref Dictionary<string, object> shortWin)
+        {
+            if (bucket == null) return;
+            int mins = GetInt(bucket, "windowDurationMins", 0);
+            if (mins >= 1440)
+            {
+                if (weekly == null) weekly = bucket;
+            }
+            else if (mins > 0)
+            {
+                if (shortWin == null) shortWin = bucket;
+            }
+        }
+
+        public static QuotaSnapshot FetchAntigravityQuota()
+        {
+            QuotaSnapshot snap = new QuotaSnapshot { ProviderTitle = "Antigravity" };
+            string agyPath = FindAgyExecutable();
+            if (string.IsNullOrEmpty(agyPath))
+            {
+                snap.ErrorMessage = "未检测到 Antigravity CLI (agy)";
+                return snap;
+            }
+
+            Process proc = null;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                if (agyPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                    agyPath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+                {
+                    psi.FileName = "cmd.exe";
+                    psi.Arguments = "/c \"\"" + agyPath + "\" usage --json\"";
+                }
+                else
+                {
+                    psi.FileName = agyPath;
+                    psi.Arguments = "usage --json";
+                }
+
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
+
+                proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    snap.ErrorMessage = "无法启动 agy CLI";
+                    return snap;
+                }
+
+                StringBuilder stdoutSb = new StringBuilder();
+                StringBuilder stderrSb = new StringBuilder();
+
+                Thread outThread = new Thread(() =>
+                {
+                    try { stdoutSb.Append(proc.StandardOutput.ReadToEnd()); } catch { }
+                });
+                Thread errThread = new Thread(() =>
+                {
+                    try { stderrSb.Append(proc.StandardError.ReadToEnd()); } catch { }
+                });
+                outThread.IsBackground = true;
+                errThread.IsBackground = true;
+                outThread.Start();
+                errThread.Start();
+
+                bool exited = proc.WaitForExit(15000);
+                if (!exited)
+                {
+                    SafeKill(proc);
+                    snap.ErrorMessage = "查询 Antigravity 额度超时";
+                    return snap;
+                }
+
+                outThread.Join(1000);
+                errThread.Join(500);
+
+                string rawOut = stdoutSb.ToString().Trim();
+                int jsonStart = rawOut.IndexOf('{');
+                int jsonEnd = rawOut.LastIndexOf('}');
+                if (jsonStart < 0 || jsonEnd <= jsonStart)
+                {
+                    snap.ErrorMessage = "未获取到 Antigravity 额度（请确认已登录 agy）";
+                    return snap;
+                }
+
+                string json = rawOut.Substring(jsonStart, jsonEnd - jsonStart + 1);
+                ParseAntigravityResponse(json, snap);
+            }
+            catch (Exception ex)
+            {
+                snap.ErrorMessage = "Antigravity 读取异常: " + ex.Message;
+            }
+            finally
+            {
+                SafeKill(proc);
+            }
+            return snap;
+        }
+
+        private static void ParseAntigravityResponse(string json, QuotaSnapshot snap)
+        {
+            JavaScriptSerializer jss = new JavaScriptSerializer();
+            Dictionary<string, object> root = jss.DeserializeObject(json) as Dictionary<string, object>;
+            if (root == null)
+            {
+                snap.ErrorMessage = "Antigravity 返回格式异常";
+                return;
+            }
+
+            Dictionary<string, object> command = GetDict(root, "command");
+            Dictionary<string, object> data = GetDict(command, "data");
+            object[] groups = GetArray(data, "groups");
+
+            if (groups == null || groups.Length == 0)
+            {
+                string resp = GetString(root, "response");
+                snap.ErrorMessage = string.IsNullOrEmpty(resp) ? "未返回额度分组信息" : resp.Split('\n')[0];
+                return;
+            }
+
+            Dictionary<string, object> geminiGroup = null;
+            Dictionary<string, object> thirdPartyGroup = null;
+
+            foreach (object gObj in groups)
+            {
+                Dictionary<string, object> g = gObj as Dictionary<string, object>;
+                if (g == null) continue;
+                string gName = GetString(g, "name") ?? "";
+                if (gName.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 && geminiGroup == null)
+                    geminiGroup = g;
+                else if (thirdPartyGroup == null)
+                    thirdPartyGroup = g;
+            }
+
+            if (geminiGroup == null)
+                geminiGroup = groups[0] as Dictionary<string, object>;
+
+            if (geminiGroup != null)
+            {
+                object[] buckets = GetArray(geminiGroup, "buckets");
+                if (buckets != null)
+                {
+                    foreach (object bObj in buckets)
+                    {
+                        Dictionary<string, object> b = bObj as Dictionary<string, object>;
+                        if (b == null) continue;
+                        string window = (GetString(b, "window") ?? "").ToLowerInvariant();
+                        string id = (GetString(b, "id") ?? "").ToLowerInvariant();
+                        double frac = GetDouble(b, "remaining_fraction", -1);
+                        DateTime? resetUtc = ParseIsoUtc(GetString(b, "reset_time"));
+
+                        if (window == "weekly" || id.Contains("weekly"))
+                        {
+                            if (frac >= 0) snap.WeeklyRemainingPct = ClampPct(frac * 100.0);
+                            snap.WeeklyResetUtc = resetUtc;
+                        }
+                        else if (window == "5h" || id.Contains("5h"))
+                        {
+                            if (frac >= 0) snap.FiveHourRemainingPct = ClampPct(frac * 100.0);
+                            snap.FiveHourResetUtc = resetUtc;
+                        }
+                    }
+                }
+            }
+
+            if (thirdPartyGroup != null)
+            {
+                snap.SecondaryGroupLabel = "Claude/GPT";
+                object[] buckets = GetArray(thirdPartyGroup, "buckets");
+                if (buckets != null)
+                {
+                    foreach (object bObj in buckets)
+                    {
+                        Dictionary<string, object> b = bObj as Dictionary<string, object>;
+                        if (b == null) continue;
+                        string window = (GetString(b, "window") ?? "").ToLowerInvariant();
+                        string id = (GetString(b, "id") ?? "").ToLowerInvariant();
+                        double frac = GetDouble(b, "remaining_fraction", -1);
+                        if (window == "weekly" || id.Contains("weekly"))
+                        {
+                            if (frac >= 0) snap.SecondaryWeeklyRemainingPct = ClampPct(frac * 100.0);
+                        }
+                    }
+                }
+            }
+
+            if (snap.WeeklyRemainingPct >= 0 || snap.FiveHourRemainingPct >= 0)
+                snap.Success = true;
+            else
+                snap.ErrorMessage = "当前方案未返回周剩余额度";
+        }
+
+        // ---- Binary Discovery Helpers ----
+        public static string FindAgyExecutable()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+            string[] directCandidates = new string[]
+            {
+                Path.Combine(localAppData, "agy", "bin", "agy.exe"),
+                Path.Combine(appData, "Antigravity", "bin", "agy.exe"),
+                Path.Combine(appData, "npm", "agy.cmd")
+            };
+            foreach (string c in directCandidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+
+            return FindInPath(new string[] { "agy.exe", "agy.cmd" });
+        }
+
+        public static string FindCodexExecutable()
+        {
+            // 1. Direct PATH lookup (standalone CLI / npm / cargo)
+            string fromPath = FindInPath(new string[] { "codex.exe", "codex.cmd" });
+            if (!string.IsNullOrEmpty(fromPath)) return fromPath;
+
+            // 2. Common CLI locations
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] commonCandidates = new string[]
+            {
+                Path.Combine(appData, "npm", "codex.cmd"),
+                Path.Combine(userProfile, ".cargo", "bin", "codex.exe")
+            };
+            foreach (string c in commonCandidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+
+            // 3. Microsoft Store OpenAI.Codex Desktop App bundled codex.exe (instant HKCU registry lookup)
+            try
+            {
+                using (RegistryKey pkgsKey = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"))
+                {
+                    if (pkgsKey != null)
+                    {
+                        string newestExe = null;
+                        DateTime newestTime = DateTime.MinValue;
+                        foreach (string subName in pkgsKey.GetSubKeyNames())
+                        {
+                            if (!subName.StartsWith("OpenAI.Codex", StringComparison.OrdinalIgnoreCase)) continue;
+                            using (RegistryKey sub = pkgsKey.OpenSubKey(subName))
+                            {
+                                string rootFolder = sub != null ? sub.GetValue("PackageRootFolder") as string : null;
+                                if (string.IsNullOrEmpty(rootFolder)) continue;
+                                string candidate = Path.Combine(rootFolder, "app", "resources", "codex.exe");
+                                if (File.Exists(candidate))
+                                {
+                                    DateTime wt = File.GetLastWriteTimeUtc(candidate);
+                                    if (wt >= newestTime)
+                                    {
+                                        newestTime = wt;
+                                        newestExe = candidate;
+                                    }
+                                }
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(newestExe)) return newestExe;
+                    }
+                }
+            }
+            catch { }
+
+            // 4. VS Code OpenAI Codex extension bundled binary
+            try
+            {
+                string extDir = Path.Combine(userProfile, ".vscode", "extensions");
+                if (Directory.Exists(extDir))
+                {
+                    string[] dirs = Directory.GetDirectories(extDir, "openai.chatgpt-*");
+                    Array.Sort(dirs);
+                    for (int i = dirs.Length - 1; i >= 0; i--)
+                    {
+                        string c = Path.Combine(dirs[i], "bin", "windows-x86_64", "codex.exe");
+                        if (File.Exists(c)) return c;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static string FindInPath(string[] names)
+        {
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                try
+                {
+                    string cleanDir = dir.Trim().Trim('"');
+                    foreach (string name in names)
+                    {
+                        string full = Path.Combine(cleanDir, name);
+                        if (File.Exists(full)) return full;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static void SafeKill(Process proc)
+        {
+            if (proc == null) return;
+            try
+            {
+                if (!proc.HasExited) proc.Kill();
+            }
+            catch { }
+            try { proc.Dispose(); } catch { }
+        }
+
+        // ---- JSON & Formatting Helpers ----
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key)) return null;
+            return d[key] as Dictionary<string, object>;
+        }
+
+        private static object[] GetArray(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key)) return null;
+            object val = d[key];
+            if (val is object[]) return (object[])val;
+            ArrayList list = val as ArrayList;
+            return list != null ? list.ToArray() : null;
+        }
+
+        private static string GetString(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return null;
+            return d[key].ToString();
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt32(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        private static long GetLong(Dictionary<string, object> d, string key, long fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt64(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        private static double GetDouble(Dictionary<string, object> d, string key, double fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToDouble(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        private static double ClampPct(double pct)
+        {
+            if (pct < 0) return 0;
+            if (pct > 100) return 100;
+            return pct;
+        }
+
+        private static DateTime? ParseIsoUtc(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return null;
+            DateTime dt;
+            if (DateTime.TryParse(s, CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out dt))
+            {
+                if (dt.Year > 1971) return dt;
+            }
+            return null;
+        }
+
+        public static string FormatPct(double pct)
+        {
+            if (pct < 0) return "--";
+            double rounded = Math.Round(pct, 1);
+            if (Math.Abs(rounded - Math.Round(rounded)) < 0.05)
+                return ((int)Math.Round(rounded)).ToString(CultureInfo.InvariantCulture) + "%";
+            return rounded.ToString("0.0", CultureInfo.InvariantCulture) + "%";
+        }
+
+        public static string FormatResetCountdown(DateTime? resetUtc)
+        {
+            if (!resetUtc.HasValue) return "";
+            TimeSpan span = resetUtc.Value - DateTime.UtcNow;
+            if (span.TotalMinutes <= 1) return "即将重置";
+            if (span.TotalDays >= 1)
+                return string.Format("{0}天{1}小时后重置", (int)span.TotalDays, span.Hours);
+            if (span.TotalHours >= 1)
+                return string.Format("{0}小时{1}分后重置", (int)span.TotalHours, span.Minutes);
+            return string.Format("{0}分钟后重置", Math.Max(1, (int)span.TotalMinutes));
+        }
+    }
+
     // Laptop internal panel brightness helper via WMI (gracefully no-ops on desktop monitors or if restricted)
     static class BrightnessHelper
     {
@@ -190,7 +846,6 @@ namespace IlluminateApp
             ShowInTaskbar = false;
             KeyPreview = true;
 
-            // Create a 1x1 transparent cursor so cursor disappears cleanly over blackout without global Cursor.Hide bugs
             try
             {
                 using (Bitmap bmp = new Bitmap(1, 1))
@@ -338,11 +993,14 @@ namespace IlluminateApp
         }
     }
 
-    // Custom Rounded Progress Bar for Memory
+    // Custom Rounded Progress Bar (supports usage mode and remaining-quota mode)
     class ModernProgressBar : Control
     {
-        private int _value;
-        public int Value
+        private double _value;
+        public bool RemainingMode { get; set; } // true = higher is healthier (green -> amber -> red)
+        public Color CustomAccentColor { get; set; }
+
+        public double Value
         {
             get { return _value; }
             set { _value = Math.Max(0, Math.Min(100, value)); Invalidate(); }
@@ -350,6 +1008,7 @@ namespace IlluminateApp
 
         public ModernProgressBar()
         {
+            CustomAccentColor = Color.Empty;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
         }
@@ -366,12 +1025,24 @@ namespace IlluminateApp
                 e.Graphics.FillPath(bgBrush, bgPath);
             }
 
-            int fillW = (int)(Width * (_value / 100.0));
-            if (fillW > radius * 2)
+            int fillW = (int)Math.Round(Width * (_value / 100.0));
+            if (fillW > 0)
             {
-                Color barColor = _value >= 85 ? Color.FromArgb(239, 68, 68)
-                               : (_value >= 70 ? Color.FromArgb(245, 158, 11)
-                               : Color.FromArgb(14, 165, 233));
+                if (fillW < radius * 2 + 2) fillW = Math.Min(Width, radius * 2 + 2);
+                Color barColor;
+                if (RemainingMode)
+                {
+                    barColor = _value <= 15 ? Color.FromArgb(239, 68, 68)
+                             : (_value <= 35 ? Color.FromArgb(245, 158, 11)
+                             : (CustomAccentColor != Color.Empty ? CustomAccentColor : Color.FromArgb(16, 185, 129)));
+                }
+                else
+                {
+                    barColor = _value >= 85 ? Color.FromArgb(239, 68, 68)
+                             : (_value >= 70 ? Color.FromArgb(245, 158, 11)
+                             : Color.FromArgb(14, 165, 233));
+                }
+
                 Rectangle fillRect = new Rectangle(0, 0, fillW - 1, Height - 1);
                 using (GraphicsPath fillPath = RoundedPanel.CreateRoundRect(fillRect, radius))
                 using (SolidBrush fillBrush = new SolidBrush(barColor))
@@ -393,6 +1064,7 @@ namespace IlluminateApp
         private bool _isExiting = false;
         private bool _shownTrayTip = false;
         private bool _boosting = false;
+        private bool _refreshingQuotas = false;
         private DateTime _awakeStart = DateTime.Now;
         private DateTime _lastHotkeyTime = DateTime.MinValue;
         private DateTime _lastDisplayWakeTime = DateTime.MinValue;
@@ -403,12 +1075,16 @@ namespace IlluminateApp
         private List<BlackoutForm> _blackoutForms = new List<BlackoutForm>();
         private int _savedBrightness = -1;
 
+        // Latest Quota Snapshots
+        private QuotaSnapshot _codexSnap;
+        private QuotaSnapshot _agySnap;
+
         // User Config
         private bool _hkCtrl = true;
         private bool _hkAlt = false;
         private bool _hkShift = false;
         private Keys _hkKey = Keys.I;
-        private bool _useHardwarePowerOff = false; // Default false = Anti-lock Blackout + 0% backlight (ideal for S0 Modern Standby!)
+        private bool _useHardwarePowerOff = false;
         private bool _autoBoost = false;
         private bool _suppressConfigEvents = false;
 
@@ -418,6 +1094,7 @@ namespace IlluminateApp
         private NotifyIcon _trayIcon;
         private ToolStripMenuItem _trayAwakeItem;
         private ToolStripMenuItem _trayScreenOffItem;
+        private ToolStripMenuItem _trayQuotaStatusItem;
 
         private Panel _statusDot;
         private Label _lblAwakeStatus;
@@ -433,6 +1110,19 @@ namespace IlluminateApp
         private Label _lblHotkeyStatus;
         private ModernButton _btnScreenOffNow;
 
+        // AI Quota UI Controls
+        private Label _lblQuotaUpdated;
+        private ModernButton _btnRefreshQuota;
+        private Label _lblCodexTitle;
+        private Label _lblCodexPct;
+        private ModernProgressBar _barCodex;
+        private Label _lblCodexDetail;
+        private Label _lblAgyTitle;
+        private Label _lblAgyPct;
+        private ModernProgressBar _barAgy;
+        private Label _lblAgyDetail;
+
+        // Memory UI Controls
         private Label _lblMemStats;
         private ModernProgressBar _memBar;
         private ModernButton _btnBoostMem;
@@ -441,6 +1131,7 @@ namespace IlluminateApp
 
         private System.Windows.Forms.Timer _uiTimer;
         private System.Windows.Forms.Timer _keepAwakeTimer;
+        private System.Windows.Forms.Timer _quotaTimer;
 
         public MainForm()
         {
@@ -453,17 +1144,15 @@ namespace IlluminateApp
             InitializeTray();
             BuildUI();
 
-            // Register display state notification
             Guid guid = NativeMethods.GUID_CONSOLE_DISPLAY_STATE;
             _powerNotifyHandle = NativeMethods.RegisterPowerSettingNotification(this.Handle, ref guid, NativeMethods.DEVICE_NOTIFY_WINDOW_HANDLE);
 
-            // Restore brightness safely if system logs off/shuts down while blacked out
             SystemEvents.SessionEnding += (s, e) => RestoreBrightnessIfNeeded();
 
-            // Start keeping awake immediately on launch
             ApplyKeepAwakeState();
             ApplyHotkey();
             UpdateMemoryUI();
+            TriggerQuotaRefresh();
 
             _uiTimer = new System.Windows.Forms.Timer();
             _uiTimer.Interval = 1500;
@@ -481,6 +1170,12 @@ namespace IlluminateApp
                 if (_keepAwake && !_isHardwareScreenOff) ApplyKeepAwakeState();
             };
             _keepAwakeTimer.Start();
+
+            // Refresh Codex & Antigravity quotas automatically every 5 minutes
+            _quotaTimer = new System.Windows.Forms.Timer();
+            _quotaTimer.Interval = 300000;
+            _quotaTimer.Tick += (s, e) => TriggerQuotaRefresh();
+            _quotaTimer.Start();
         }
 
         private void InitializeWindow()
@@ -488,7 +1183,7 @@ namespace IlluminateApp
             Text = "Illuminate";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(390, 558);
+            ClientSize = new Size(420, 682);
             BackColor = Color.FromArgb(15, 23, 42);
             ForeColor = Color.FromArgb(248, 250, 252);
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -517,6 +1212,12 @@ namespace IlluminateApp
             openItem.Font = new Font(menu.Font, FontStyle.Bold);
             openItem.Click += (s, e) => RestoreFromTray();
 
+            _trayQuotaStatusItem = new ToolStripMenuItem("AI 额度：读取中...");
+            _trayQuotaStatusItem.Enabled = false;
+
+            ToolStripMenuItem refreshQuotaItem = new ToolStripMenuItem("刷新 AI 周额度");
+            refreshQuotaItem.Click += (s, e) => TriggerQuotaRefresh();
+
             _trayScreenOffItem = new ToolStripMenuItem("立即息屏");
             _trayScreenOffItem.Click += (s, e) => TurnScreenOffFromButton();
 
@@ -531,6 +1232,9 @@ namespace IlluminateApp
             exitItem.Click += (s, e) => ExitApplication();
 
             menu.Items.Add(openItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(_trayQuotaStatusItem);
+            menu.Items.Add(refreshQuotaItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_trayScreenOffItem);
             menu.Items.Add(boostItem);
@@ -548,15 +1252,17 @@ namespace IlluminateApp
 
         private void BuildUI()
         {
+            int cardW = Width - 32;
+
             // Top draggable header bar
             Panel header = new Panel();
-            header.Bounds = new Rectangle(1, 1, Width - 2, 56);
+            header.Bounds = new Rectangle(1, 1, Width - 2, 52);
             header.BackColor = Color.FromArgb(15, 23, 42);
             header.MouseDown += DragWindow_MouseDown;
             Controls.Add(header);
 
             PictureBox logoBox = new PictureBox();
-            logoBox.Bounds = new Rectangle(16, 12, 32, 32);
+            logoBox.Bounds = new Rectangle(16, 10, 32, 32);
             logoBox.SizeMode = PictureBoxSizeMode.StretchImage;
             if (this.Icon != null) logoBox.Image = this.Icon.ToBitmap();
             logoBox.MouseDown += DragWindow_MouseDown;
@@ -566,23 +1272,22 @@ namespace IlluminateApp
             lblTitle.Text = "Illuminate";
             lblTitle.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
             lblTitle.ForeColor = Color.FromArgb(254, 240, 138);
-            lblTitle.Bounds = new Rectangle(56, 8, 180, 24);
+            lblTitle.Bounds = new Rectangle(56, 6, 180, 24);
             lblTitle.MouseDown += DragWindow_MouseDown;
             header.Controls.Add(lblTitle);
 
             Label lblSub = new Label();
-            lblSub.Text = "防休眠 · 快捷键息屏 · 内存优化";
-            lblSub.Font = new Font("Microsoft YaHei UI", 8f);
+            lblSub.Text = "防休眠 · 快捷键息屏 · AI 周额度 · 内存优化";
+            lblSub.Font = new Font("Microsoft YaHei UI", 7.8f);
             lblSub.ForeColor = Color.FromArgb(148, 163, 184);
-            lblSub.Bounds = new Rectangle(57, 32, 220, 16);
+            lblSub.Bounds = new Rectangle(57, 30, 260, 16);
             lblSub.MouseDown += DragWindow_MouseDown;
             header.Controls.Add(lblSub);
 
-            // Minimize to tray button
             ModernButton btnMin = new ModernButton();
             btnMin.Text = "—";
             btnMin.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            btnMin.Bounds = new Rectangle(Width - 78, 14, 30, 28);
+            btnMin.Bounds = new Rectangle(Width - 78, 12, 30, 28);
             btnMin.BaseColor = Color.FromArgb(30, 41, 59);
             btnMin.HoverColor = Color.FromArgb(51, 65, 85);
             btnMin.ForeColor = Color.FromArgb(203, 213, 225);
@@ -590,11 +1295,10 @@ namespace IlluminateApp
             btnMin.Click += (s, e) => MinimizeToTray();
             header.Controls.Add(btnMin);
 
-            // Close (Hide to tray) button
             ModernButton btnClose = new ModernButton();
             btnClose.Text = "×";
             btnClose.Font = new Font("Segoe UI", 12f, FontStyle.Regular);
-            btnClose.Bounds = new Rectangle(Width - 42, 14, 30, 28);
+            btnClose.Bounds = new Rectangle(Width - 42, 12, 30, 28);
             btnClose.BaseColor = Color.FromArgb(30, 41, 59);
             btnClose.HoverColor = Color.FromArgb(220, 38, 38);
             btnClose.ForeColor = Color.FromArgb(203, 213, 225);
@@ -604,11 +1308,11 @@ namespace IlluminateApp
 
             // ================= CARD 1: KEEP AWAKE =================
             RoundedPanel cardAwake = new RoundedPanel();
-            cardAwake.Bounds = new Rectangle(16, 66, Width - 32, 98);
+            cardAwake.Bounds = new Rectangle(16, 58, cardW, 88);
             Controls.Add(cardAwake);
 
             _statusDot = new Panel();
-            _statusDot.Bounds = new Rectangle(16, 20, 12, 12);
+            _statusDot.Bounds = new Rectangle(16, 18, 12, 12);
             _statusDot.BackColor = Color.Transparent;
             _statusDot.Paint += (s, e) =>
             {
@@ -621,49 +1325,144 @@ namespace IlluminateApp
 
             _lblAwakeStatus = new Label();
             _lblAwakeStatus.Text = "电脑防休眠：已开启";
-            _lblAwakeStatus.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
+            _lblAwakeStatus.Font = new Font("Microsoft YaHei UI", 10.2f, FontStyle.Bold);
             _lblAwakeStatus.ForeColor = Color.FromArgb(248, 250, 252);
-            _lblAwakeStatus.Bounds = new Rectangle(36, 15, 190, 24);
+            _lblAwakeStatus.Bounds = new Rectangle(36, 13, 210, 22);
             cardAwake.Controls.Add(_lblAwakeStatus);
 
             _lblUptime = new Label();
             _lblUptime.Text = "已保持常亮：00:00:00";
-            _lblUptime.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _lblUptime.Font = new Font("Microsoft YaHei UI", 8.3f);
             _lblUptime.ForeColor = Color.FromArgb(148, 163, 184);
-            _lblUptime.Bounds = new Rectangle(16, 46, 210, 18);
+            _lblUptime.Bounds = new Rectangle(16, 41, 230, 18);
             cardAwake.Controls.Add(_lblUptime);
 
             Label lblAwakeHint = new Label();
-            lblAwakeHint.Text = "兼容 S0 现代待机防休眠锁屏，退出后自动恢复";
-            lblAwakeHint.Font = new Font("Microsoft YaHei UI", 7.7f);
+            lblAwakeHint.Text = "兼容 S0 现代待机防休眠锁屏，彻底退出后自动恢复";
+            lblAwakeHint.Font = new Font("Microsoft YaHei UI", 7.6f);
             lblAwakeHint.ForeColor = Color.FromArgb(100, 116, 139);
-            lblAwakeHint.Bounds = new Rectangle(16, 68, 270, 18);
+            lblAwakeHint.Bounds = new Rectangle(16, 62, 275, 16);
             cardAwake.Controls.Add(lblAwakeHint);
 
             _btnToggleAwake = new ModernButton();
             _btnToggleAwake.Text = "暂停防休眠";
-            _btnToggleAwake.Bounds = new Rectangle(cardAwake.Width - 112, 22, 96, 36);
+            _btnToggleAwake.Bounds = new Rectangle(cardAwake.Width - 110, 20, 94, 34);
             _btnToggleAwake.BaseColor = Color.FromArgb(16, 185, 129);
             _btnToggleAwake.HoverColor = Color.FromArgb(5, 150, 105);
             _btnToggleAwake.Click += (s, e) => ToggleKeepAwake();
             cardAwake.Controls.Add(_btnToggleAwake);
 
-            // ================= CARD 2: SCREEN HOTKEY =================
+            // ================= CARD 2: AI WEEKLY QUOTAS =================
+            RoundedPanel cardQuota = new RoundedPanel();
+            cardQuota.Bounds = new Rectangle(16, 156, cardW, 174);
+            Controls.Add(cardQuota);
+
+            Label lblQuotaTitle = new Label();
+            lblQuotaTitle.Text = "AI 订阅周剩余额度";
+            lblQuotaTitle.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+            lblQuotaTitle.ForeColor = Color.FromArgb(167, 139, 250);
+            lblQuotaTitle.Bounds = new Rectangle(16, 12, 160, 22);
+            cardQuota.Controls.Add(lblQuotaTitle);
+
+            _lblQuotaUpdated = new Label();
+            _lblQuotaUpdated.Text = "正在查询...";
+            _lblQuotaUpdated.Font = new Font("Microsoft YaHei UI", 7.8f);
+            _lblQuotaUpdated.ForeColor = Color.FromArgb(148, 163, 184);
+            _lblQuotaUpdated.TextAlign = ContentAlignment.MiddleRight;
+            _lblQuotaUpdated.Bounds = new Rectangle(cardQuota.Width - 180, 13, 98, 20);
+            cardQuota.Controls.Add(_lblQuotaUpdated);
+
+            _btnRefreshQuota = new ModernButton();
+            _btnRefreshQuota.Text = "刷新";
+            _btnRefreshQuota.Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Bold);
+            _btnRefreshQuota.Bounds = new Rectangle(cardQuota.Width - 74, 10, 58, 25);
+            _btnRefreshQuota.BaseColor = Color.FromArgb(76, 29, 149);
+            _btnRefreshQuota.HoverColor = Color.FromArgb(109, 40, 217);
+            _btnRefreshQuota.ForeColor = Color.FromArgb(237, 233, 254);
+            _btnRefreshQuota.CornerRadius = 6;
+            _btnRefreshQuota.Click += (s, e) => TriggerQuotaRefresh();
+            cardQuota.Controls.Add(_btnRefreshQuota);
+
+            // -- Codex Row --
+            _lblCodexTitle = new Label();
+            _lblCodexTitle.Text = "Codex · 周剩余";
+            _lblCodexTitle.Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            _lblCodexTitle.ForeColor = Color.FromArgb(226, 232, 240);
+            _lblCodexTitle.Bounds = new Rectangle(16, 44, 240, 18);
+            cardQuota.Controls.Add(_lblCodexTitle);
+
+            _lblCodexPct = new Label();
+            _lblCodexPct.Text = "--";
+            _lblCodexPct.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            _lblCodexPct.ForeColor = Color.FromArgb(52, 211, 153);
+            _lblCodexPct.TextAlign = ContentAlignment.MiddleRight;
+            _lblCodexPct.Bounds = new Rectangle(cardQuota.Width - 110, 42, 94, 20);
+            cardQuota.Controls.Add(_lblCodexPct);
+
+            _barCodex = new ModernProgressBar();
+            _barCodex.RemainingMode = true;
+            _barCodex.CustomAccentColor = Color.FromArgb(16, 185, 129);
+            _barCodex.Bounds = new Rectangle(16, 66, cardQuota.Width - 32, 8);
+            cardQuota.Controls.Add(_barCodex);
+
+            _lblCodexDetail = new Label();
+            _lblCodexDetail.Text = "正在读取官方 Codex CLI 实时额度...";
+            _lblCodexDetail.Font = new Font("Microsoft YaHei UI", 7.8f);
+            _lblCodexDetail.ForeColor = Color.FromArgb(148, 163, 184);
+            _lblCodexDetail.Bounds = new Rectangle(16, 78, cardQuota.Width - 32, 18);
+            cardQuota.Controls.Add(_lblCodexDetail);
+
+            // Subtle divider line
+            Panel quotaDivider = new Panel();
+            quotaDivider.Bounds = new Rectangle(16, 102, cardQuota.Width - 32, 1);
+            quotaDivider.BackColor = Color.FromArgb(51, 65, 85);
+            cardQuota.Controls.Add(quotaDivider);
+
+            // -- Antigravity Row --
+            _lblAgyTitle = new Label();
+            _lblAgyTitle.Text = "Antigravity · Gemini 周剩余";
+            _lblAgyTitle.Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            _lblAgyTitle.ForeColor = Color.FromArgb(226, 232, 240);
+            _lblAgyTitle.Bounds = new Rectangle(16, 110, 245, 18);
+            cardQuota.Controls.Add(_lblAgyTitle);
+
+            _lblAgyPct = new Label();
+            _lblAgyPct.Text = "--";
+            _lblAgyPct.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            _lblAgyPct.ForeColor = Color.FromArgb(167, 139, 250);
+            _lblAgyPct.TextAlign = ContentAlignment.MiddleRight;
+            _lblAgyPct.Bounds = new Rectangle(cardQuota.Width - 110, 108, 94, 20);
+            cardQuota.Controls.Add(_lblAgyPct);
+
+            _barAgy = new ModernProgressBar();
+            _barAgy.RemainingMode = true;
+            _barAgy.CustomAccentColor = Color.FromArgb(139, 92, 246);
+            _barAgy.Bounds = new Rectangle(16, 132, cardQuota.Width - 32, 8);
+            cardQuota.Controls.Add(_barAgy);
+
+            _lblAgyDetail = new Label();
+            _lblAgyDetail.Text = "正在读取官方 Antigravity CLI 实时额度...";
+            _lblAgyDetail.Font = new Font("Microsoft YaHei UI", 7.8f);
+            _lblAgyDetail.ForeColor = Color.FromArgb(148, 163, 184);
+            _lblAgyDetail.Bounds = new Rectangle(16, 144, cardQuota.Width - 32, 18);
+            cardQuota.Controls.Add(_lblAgyDetail);
+
+            // ================= CARD 3: SCREEN HOTKEY =================
             RoundedPanel cardHotkey = new RoundedPanel();
-            cardHotkey.Bounds = new Rectangle(16, 176, Width - 32, 174);
+            cardHotkey.Bounds = new Rectangle(16, 340, cardW, 158);
             Controls.Add(cardHotkey);
 
             Label lblHkTitle = new Label();
             lblHkTitle.Text = "快捷键息屏 / 亮屏 (Illuminate)";
             lblHkTitle.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
             lblHkTitle.ForeColor = Color.FromArgb(253, 224, 71);
-            lblHkTitle.Bounds = new Rectangle(16, 14, 240, 22);
+            lblHkTitle.Bounds = new Rectangle(16, 12, 250, 22);
             cardHotkey.Controls.Add(lblHkTitle);
 
             _btnScreenOffNow = new ModernButton();
             _btnScreenOffNow.Text = "立即息屏";
-            _btnScreenOffNow.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
-            _btnScreenOffNow.Bounds = new Rectangle(cardHotkey.Width - 94, 11, 78, 28);
+            _btnScreenOffNow.Font = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Bold);
+            _btnScreenOffNow.Bounds = new Rectangle(cardHotkey.Width - 94, 10, 78, 26);
             _btnScreenOffNow.BaseColor = Color.FromArgb(245, 158, 11);
             _btnScreenOffNow.HoverColor = Color.FromArgb(217, 119, 6);
             _btnScreenOffNow.ForeColor = Color.FromArgb(15, 23, 42);
@@ -672,9 +1471,9 @@ namespace IlluminateApp
 
             _suppressConfigEvents = true;
 
-            _chkCtrl = CreateDarkCheckBox("Ctrl", 16, 48, 56, _hkCtrl);
-            _chkAlt = CreateDarkCheckBox("Alt", 76, 48, 52, _hkAlt);
-            _chkShift = CreateDarkCheckBox("Shift", 132, 48, 60, _hkShift);
+            _chkCtrl = CreateDarkCheckBox("Ctrl", 16, 44, 56, _hkCtrl);
+            _chkAlt = CreateDarkCheckBox("Alt", 76, 44, 52, _hkAlt);
+            _chkShift = CreateDarkCheckBox("Shift", 132, 44, 60, _hkShift);
             cardHotkey.Controls.Add(_chkCtrl);
             cardHotkey.Controls.Add(_chkAlt);
             cardHotkey.Controls.Add(_chkShift);
@@ -683,7 +1482,7 @@ namespace IlluminateApp
             lblPlus.Text = "+";
             lblPlus.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
             lblPlus.ForeColor = Color.FromArgb(148, 163, 184);
-            lblPlus.Bounds = new Rectangle(196, 48, 18, 24);
+            lblPlus.Bounds = new Rectangle(196, 44, 18, 22);
             cardHotkey.Controls.Add(lblPlus);
 
             _cmbKey = new ComboBox();
@@ -692,7 +1491,7 @@ namespace IlluminateApp
             _cmbKey.ForeColor = Color.FromArgb(248, 250, 252);
             _cmbKey.FlatStyle = FlatStyle.Flat;
             _cmbKey.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            _cmbKey.Bounds = new Rectangle(218, 45, 122, 26);
+            _cmbKey.Bounds = new Rectangle(218, 41, 152, 26);
 
             List<Keys> availableKeys = new List<Keys>();
             for (Keys k = Keys.A; k <= Keys.Z; k++) availableKeys.Add(k);
@@ -703,14 +1502,13 @@ namespace IlluminateApp
             else _cmbKey.SelectedItem = Keys.I;
             cardHotkey.Controls.Add(_cmbKey);
 
-            // Screen-off mode radio buttons
             _radBlackout = new RadioButton();
             _radBlackout.Text = "黑屏熄灯 (推荐·防锁屏秒亮)";
             _radBlackout.Checked = !_useHardwarePowerOff;
             _radBlackout.ForeColor = Color.FromArgb(226, 232, 240);
             _radBlackout.BackColor = Color.Transparent;
             _radBlackout.Font = new Font("Microsoft YaHei UI", 8.2f);
-            _radBlackout.Bounds = new Rectangle(16, 82, 185, 22);
+            _radBlackout.Bounds = new Rectangle(16, 76, 195, 22);
             _radBlackout.Cursor = Cursors.Hand;
             cardHotkey.Controls.Add(_radBlackout);
 
@@ -720,7 +1518,7 @@ namespace IlluminateApp
             _radHardwareOff.ForeColor = Color.FromArgb(148, 163, 184);
             _radHardwareOff.BackColor = Color.Transparent;
             _radHardwareOff.Font = new Font("Microsoft YaHei UI", 8.2f);
-            _radHardwareOff.Bounds = new Rectangle(205, 82, 145, 22);
+            _radHardwareOff.Bounds = new Rectangle(216, 76, 155, 22);
             _radHardwareOff.Cursor = Cursors.Hand;
             cardHotkey.Controls.Add(_radHardwareOff);
 
@@ -758,28 +1556,28 @@ namespace IlluminateApp
 
             _lblHotkeyStatus = new Label();
             _lblHotkeyStatus.Text = "已生效：按 Ctrl + I 息屏，再按亮屏";
-            _lblHotkeyStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _lblHotkeyStatus.Font = new Font("Microsoft YaHei UI", 8.3f);
             _lblHotkeyStatus.ForeColor = Color.FromArgb(52, 211, 153);
-            _lblHotkeyStatus.Bounds = new Rectangle(16, 114, cardHotkey.Width - 32, 20);
+            _lblHotkeyStatus.Bounds = new Rectangle(16, 105, cardHotkey.Width - 32, 18);
             cardHotkey.Controls.Add(_lblHotkeyStatus);
 
             Label lblHkTip = new Label();
             lblHkTip.Text = "黑屏熄灯模式会自动压低背光并全黑遮罩，不触发S0休眠锁屏";
             lblHkTip.Font = new Font("Microsoft YaHei UI", 7.5f);
             lblHkTip.ForeColor = Color.FromArgb(100, 116, 139);
-            lblHkTip.Bounds = new Rectangle(16, 140, cardHotkey.Width - 32, 20);
+            lblHkTip.Bounds = new Rectangle(16, 128, cardHotkey.Width - 32, 18);
             cardHotkey.Controls.Add(lblHkTip);
 
-            // ================= CARD 3: MEMORY BOOST =================
+            // ================= CARD 4: MEMORY BOOST =================
             RoundedPanel cardMem = new RoundedPanel();
-            cardMem.Bounds = new Rectangle(16, 362, Width - 32, 132);
+            cardMem.Bounds = new Rectangle(16, 508, cardW, 118);
             Controls.Add(cardMem);
 
             Label lblMemTitle = new Label();
             lblMemTitle.Text = "内存温和优化 (Memory Boost)";
             lblMemTitle.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
             lblMemTitle.ForeColor = Color.FromArgb(56, 189, 248);
-            lblMemTitle.Bounds = new Rectangle(16, 14, 220, 22);
+            lblMemTitle.Bounds = new Rectangle(16, 12, 215, 22);
             cardMem.Controls.Add(lblMemTitle);
 
             _lblMemStats = new Label();
@@ -787,17 +1585,17 @@ namespace IlluminateApp
             _lblMemStats.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
             _lblMemStats.ForeColor = Color.FromArgb(203, 213, 225);
             _lblMemStats.TextAlign = ContentAlignment.MiddleRight;
-            _lblMemStats.Bounds = new Rectangle(cardMem.Width - 175, 14, 159, 22);
+            _lblMemStats.Bounds = new Rectangle(cardMem.Width - 175, 12, 159, 22);
             cardMem.Controls.Add(_lblMemStats);
 
             _memBar = new ModernProgressBar();
-            _memBar.Bounds = new Rectangle(16, 44, cardMem.Width - 32, 10);
+            _memBar.Bounds = new Rectangle(16, 40, cardMem.Width - 32, 8);
             cardMem.Controls.Add(_memBar);
 
             _btnBoostMem = new ModernButton();
             _btnBoostMem.Text = "一键清理内存";
-            _btnBoostMem.Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
-            _btnBoostMem.Bounds = new Rectangle(16, 64, 118, 32);
+            _btnBoostMem.Font = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Bold);
+            _btnBoostMem.Bounds = new Rectangle(16, 57, 116, 30);
             _btnBoostMem.BaseColor = Color.FromArgb(14, 165, 233);
             _btnBoostMem.HoverColor = Color.FromArgb(2, 132, 199);
             _btnBoostMem.Click += (s, e) => TriggerMemoryBoost(false);
@@ -805,14 +1603,14 @@ namespace IlluminateApp
 
             _lblBoostResult = new Label();
             _lblBoostResult.Text = "适合长时间开机后释放闲置内存";
-            _lblBoostResult.Font = new Font("Microsoft YaHei UI", 8.2f);
+            _lblBoostResult.Font = new Font("Microsoft YaHei UI", 8.1f);
             _lblBoostResult.ForeColor = Color.FromArgb(148, 163, 184);
             _lblBoostResult.TextAlign = ContentAlignment.MiddleLeft;
-            _lblBoostResult.Bounds = new Rectangle(144, 64, cardMem.Width - 156, 32);
+            _lblBoostResult.Bounds = new Rectangle(142, 57, cardMem.Width - 156, 30);
             cardMem.Controls.Add(_lblBoostResult);
 
-            _chkAutoBoost = CreateDarkCheckBox("内存超过 85% 时自动温和优化 (每10分钟最多一次)", 16, 103, cardMem.Width - 32, _autoBoost);
-            _chkAutoBoost.Font = new Font("Microsoft YaHei UI", 8f);
+            _chkAutoBoost = CreateDarkCheckBox("内存超过 85% 时自动温和优化 (每10分钟最多一次)", 16, 93, cardMem.Width - 32, _autoBoost);
+            _chkAutoBoost.Font = new Font("Microsoft YaHei UI", 7.8f);
             _chkAutoBoost.ForeColor = Color.FromArgb(148, 163, 184);
             _chkAutoBoost.CheckedChanged += (s, e) =>
             {
@@ -822,10 +1620,11 @@ namespace IlluminateApp
             cardMem.Controls.Add(_chkAutoBoost);
 
             // ================= FOOTER BUTTONS =================
+            int footerBtnW = (cardW - 12) / 2;
             ModernButton btnHideTray = new ModernButton();
             btnHideTray.Text = "挂入后台托盘";
             btnHideTray.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            btnHideTray.Bounds = new Rectangle(16, 506, 170, 36);
+            btnHideTray.Bounds = new Rectangle(16, 636, footerBtnW, 34);
             btnHideTray.BaseColor = Color.FromArgb(30, 41, 59);
             btnHideTray.HoverColor = Color.FromArgb(51, 65, 85);
             btnHideTray.BorderColor = Color.FromArgb(71, 85, 105);
@@ -836,7 +1635,7 @@ namespace IlluminateApp
             ModernButton btnExit = new ModernButton();
             btnExit.Text = "彻底退出 (恢复休眠)";
             btnExit.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            btnExit.Bounds = new Rectangle(Width - 186, 506, 170, 36);
+            btnExit.Bounds = new Rectangle(16 + footerBtnW + 12, 636, footerBtnW, 34);
             btnExit.BaseColor = Color.FromArgb(69, 26, 36);
             btnExit.HoverColor = Color.FromArgb(153, 27, 27);
             btnExit.BorderColor = Color.FromArgb(185, 28, 28);
@@ -867,6 +1666,168 @@ namespace IlluminateApp
             }
         }
 
+        // ================= AI QUOTA REFRESH LOGIC =================
+        private void TriggerQuotaRefresh()
+        {
+            if (_refreshingQuotas) return;
+            _refreshingQuotas = true;
+
+            if (_btnRefreshQuota != null)
+            {
+                _btnRefreshQuota.Enabled = false;
+                _btnRefreshQuota.Text = "查询中";
+            }
+            if (_lblQuotaUpdated != null)
+            {
+                _lblQuotaUpdated.Text = "正在同步...";
+            }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                QuotaSnapshot codexRes = null;
+                QuotaSnapshot agyRes = null;
+
+                using (ManualResetEvent doneCodex = new ManualResetEvent(false))
+                using (ManualResetEvent doneAgy = new ManualResetEvent(false))
+                {
+                    ThreadPool.QueueUserWorkItem(__ =>
+                    {
+                        try { codexRes = QuotaService.FetchCodexQuota(); }
+                        catch (Exception ex) { codexRes = new QuotaSnapshot { ProviderTitle = "Codex", ErrorMessage = ex.Message }; }
+                        finally { try { doneCodex.Set(); } catch { } }
+                    });
+
+                    ThreadPool.QueueUserWorkItem(__ =>
+                    {
+                        try { agyRes = QuotaService.FetchAntigravityQuota(); }
+                        catch (Exception ex) { agyRes = new QuotaSnapshot { ProviderTitle = "Antigravity", ErrorMessage = ex.Message }; }
+                        finally { try { doneAgy.Set(); } catch { } }
+                    });
+
+                    doneCodex.WaitOne(16000);
+                    doneAgy.WaitOne(16000);
+                }
+
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        _refreshingQuotas = false;
+                        _codexSnap = codexRes;
+                        _agySnap = agyRes;
+
+                        if (_btnRefreshQuota != null)
+                        {
+                            _btnRefreshQuota.Enabled = true;
+                            _btnRefreshQuota.Text = "刷新";
+                        }
+                        if (_lblQuotaUpdated != null)
+                        {
+                            _lblQuotaUpdated.Text = "更新于 " + DateTime.Now.ToString("HH:mm");
+                        }
+
+                        RenderQuotaUI();
+                    }));
+                }
+                catch { _refreshingQuotas = false; }
+            });
+        }
+
+        private Color GetRemainingColor(double pct, Color normalColor)
+        {
+            if (pct <= 15) return Color.FromArgb(248, 113, 113);
+            if (pct <= 35) return Color.FromArgb(251, 191, 36);
+            return normalColor;
+        }
+
+        private void RenderQuotaUI()
+        {
+            // Render Codex
+            if (_codexSnap != null && _codexSnap.Success)
+            {
+                double displayPct = _codexSnap.WeeklyRemainingPct >= 0 ? _codexSnap.WeeklyRemainingPct : _codexSnap.FiveHourRemainingPct;
+                string suffix = _codexSnap.WeeklyRemainingPct >= 0 ? " · 周剩余" : " · 5h 剩余";
+                _lblCodexTitle.Text = _codexSnap.ProviderTitle + suffix;
+                _lblCodexPct.Text = QuotaService.FormatPct(displayPct);
+                _lblCodexPct.ForeColor = GetRemainingColor(displayPct, Color.FromArgb(52, 211, 153));
+                _barCodex.Value = Math.Max(0, displayPct);
+
+                List<string> parts = new List<string>();
+                if (_codexSnap.WeeklyRemainingPct >= 0 && _codexSnap.FiveHourRemainingPct >= 0)
+                    parts.Add("5h 剩余 " + QuotaService.FormatPct(_codexSnap.FiveHourRemainingPct));
+                string resetTxt = QuotaService.FormatResetCountdown(_codexSnap.WeeklyResetUtc ?? _codexSnap.FiveHourResetUtc);
+                if (!string.IsNullOrEmpty(resetTxt))
+                    parts.Add("周额度 " + resetTxt);
+                _lblCodexDetail.Text = parts.Count > 0 ? string.Join(" · ", parts.ToArray()) : "数据来源：Codex 官方接口";
+                _lblCodexDetail.ForeColor = Color.FromArgb(148, 163, 184);
+            }
+            else
+            {
+                _lblCodexTitle.Text = "Codex · 周剩余";
+                _lblCodexPct.Text = "--";
+                _lblCodexPct.ForeColor = Color.FromArgb(100, 116, 139);
+                _barCodex.Value = 0;
+                _lblCodexDetail.Text = (_codexSnap != null && !string.IsNullOrEmpty(_codexSnap.ErrorMessage))
+                    ? _codexSnap.ErrorMessage : "未读取到 Codex 额度";
+                _lblCodexDetail.ForeColor = Color.FromArgb(248, 113, 113);
+            }
+
+            // Render Antigravity
+            if (_agySnap != null && _agySnap.Success)
+            {
+                double displayPct = _agySnap.WeeklyRemainingPct >= 0 ? _agySnap.WeeklyRemainingPct : _agySnap.FiveHourRemainingPct;
+                string suffix = _agySnap.WeeklyRemainingPct >= 0 ? " · Gemini 周剩余" : " · Gemini 5h 剩余";
+                _lblAgyTitle.Text = "Antigravity" + suffix;
+                _lblAgyPct.Text = QuotaService.FormatPct(displayPct);
+                _lblAgyPct.ForeColor = GetRemainingColor(displayPct, Color.FromArgb(167, 139, 250));
+                _barAgy.Value = Math.Max(0, displayPct);
+
+                List<string> parts = new List<string>();
+                if (_agySnap.WeeklyRemainingPct >= 0 && _agySnap.FiveHourRemainingPct >= 0)
+                    parts.Add("5h " + QuotaService.FormatPct(_agySnap.FiveHourRemainingPct));
+                if (_agySnap.SecondaryWeeklyRemainingPct >= 0)
+                    parts.Add((_agySnap.SecondaryGroupLabel ?? "3P") + " 周 " + QuotaService.FormatPct(_agySnap.SecondaryWeeklyRemainingPct));
+                string resetTxt = QuotaService.FormatResetCountdown(_agySnap.WeeklyResetUtc ?? _agySnap.FiveHourResetUtc);
+                if (!string.IsNullOrEmpty(resetTxt))
+                    parts.Add(resetTxt);
+                _lblAgyDetail.Text = parts.Count > 0 ? string.Join(" · ", parts.ToArray()) : "数据来源：Antigravity 官方 CLI";
+                _lblAgyDetail.ForeColor = Color.FromArgb(148, 163, 184);
+            }
+            else
+            {
+                _lblAgyTitle.Text = "Antigravity · Gemini 周剩余";
+                _lblAgyPct.Text = "--";
+                _lblAgyPct.ForeColor = Color.FromArgb(100, 116, 139);
+                _barAgy.Value = 0;
+                _lblAgyDetail.Text = (_agySnap != null && !string.IsNullOrEmpty(_agySnap.ErrorMessage))
+                    ? _agySnap.ErrorMessage : "未读取到 Antigravity 额度";
+                _lblAgyDetail.ForeColor = Color.FromArgb(248, 113, 113);
+            }
+
+            UpdateTrayQuotaSummary();
+        }
+
+        private void UpdateTrayQuotaSummary()
+        {
+            string cPct = (_codexSnap != null && _codexSnap.Success && _codexSnap.WeeklyRemainingPct >= 0)
+                ? QuotaService.FormatPct(_codexSnap.WeeklyRemainingPct) : "--";
+            string aPct = (_agySnap != null && _agySnap.Success && _agySnap.WeeklyRemainingPct >= 0)
+                ? QuotaService.FormatPct(_agySnap.WeeklyRemainingPct) : "--";
+
+            if (_trayQuotaStatusItem != null)
+            {
+                _trayQuotaStatusItem.Text = string.Format("周剩余：Codex {0} | AGY {1}", cPct, aPct);
+            }
+
+            if (_trayIcon != null)
+            {
+                string awakeTag = _keepAwake ? "防休眠" : "已暂停";
+                string tip = string.Format("Illuminate ({0}) | Codex {1} · AGY {2}", awakeTag, cPct, aPct);
+                if (tip.Length > 63) tip = tip.Substring(0, 63);
+                _trayIcon.Text = tip;
+            }
+        }
+
         // ================= KEEP AWAKE LOGIC =================
         private void ToggleKeepAwake()
         {
@@ -879,7 +1840,6 @@ namespace IlluminateApp
         {
             if (_keepAwake)
             {
-                // Include ES_DISPLAY_REQUIRED so S0 Modern Standby laptops NEVER enter standby or auto-lock!
                 NativeMethods.SetThreadExecutionState(
                     NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED | NativeMethods.ES_DISPLAY_REQUIRED);
             }
@@ -901,9 +1861,9 @@ namespace IlluminateApp
             {
                 _trayAwakeItem.Checked = _keepAwake;
                 _trayAwakeItem.Text = _keepAwake ? "防休眠：已开启" : "防休眠：已暂停";
-                _trayIcon.Text = _keepAwake ? "Illuminate - 防休眠运行中" : "Illuminate - 已暂停防休眠";
             }
 
+            UpdateTrayQuotaSummary();
             UpdateUptimeUI();
         }
 
@@ -971,7 +1931,6 @@ namespace IlluminateApp
                 return;
             _lastHotkeyTime = DateTime.Now;
 
-            // If blackout mode is currently active, always wake immediately!
             if (_isBlackoutActive)
             {
                 ExitBlackoutMode();
@@ -980,14 +1939,10 @@ namespace IlluminateApp
 
             if (!_useHardwarePowerOff)
             {
-                // Default Mode: Instant pure-black curtain + dim backlight to 0% (Zero flicker, Zero S0 lock!)
                 EnterBlackoutMode();
             }
             else
             {
-                // Hardware Power Off mode with anti-flicker wake guard:
-                // Pressing Ctrl before I often wakes the monitor 50ms BEFORE WM_HOTKEY arrives!
-                // If the display JUST woke up within the last 1.5s, treat this Ctrl+I as "wake complete" and do NOT turn off again!
                 if (_isHardwareScreenOff || (DateTime.Now - _lastDisplayWakeTime).TotalMilliseconds < 1500)
                 {
                     TurnHardwareScreenOn();
@@ -1011,13 +1966,11 @@ namespace IlluminateApp
             }
         }
 
-        // ---- Mode 1: Anti-Lock Blackout + Minimum Backlight ----
         private void EnterBlackoutMode()
         {
             if (_isBlackoutActive) return;
             _isBlackoutActive = true;
 
-            // Cover every connected screen immediately with pure #000000
             foreach (Screen scr in Screen.AllScreens)
             {
                 BlackoutForm bf = new BlackoutForm(scr.Bounds, () =>
@@ -1028,7 +1981,6 @@ namespace IlluminateApp
                 bf.Show();
             }
 
-            // Dim laptop backlight to 0% in background (instant visual blackout, no UI stall)
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int current = BrightnessHelper.GetBrightness();
@@ -1064,7 +2016,6 @@ namespace IlluminateApp
             }
         }
 
-        // ---- Mode 2: Hardware Monitor Power Off (with anti-flicker wake guard) ----
         private void TurnHardwareScreenOffAfterKeyRelease()
         {
             Keys triggerKey = _hkKey;
@@ -1084,7 +2035,6 @@ namespace IlluminateApp
                 }
                 Thread.Sleep(150);
                 _isHardwareScreenOff = true;
-                // Release ES_DISPLAY_REQUIRED briefly so hardware monitor power off is respected
                 if (_keepAwake)
                     NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED);
                 NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, NativeMethods.WM_SYSCOMMAND, (IntPtr)NativeMethods.SC_MONITORPOWER, (IntPtr)2);
@@ -1299,7 +2249,6 @@ namespace IlluminateApp
                         bool nowOff = (ps.Data == 0);
                         if (_isHardwareScreenOff && !nowOff)
                         {
-                            // Display just woke up from hardware-off! Record timestamp to prevent Ctrl+I double-toggle flicker
                             _lastDisplayWakeTime = DateTime.Now;
                             if (_keepAwake) ApplyKeepAwakeState();
                         }
@@ -1363,8 +2312,29 @@ namespace IlluminateApp
         }
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            // Optional diagnostic CLI switch: Illuminate.exe --check-quotas
+            if (args != null && args.Length > 0 && args[0] == "--check-quotas")
+            {
+                QuotaSnapshot c = QuotaService.FetchCodexQuota();
+                QuotaSnapshot a = QuotaService.FetchAntigravityQuota();
+                string report =
+                    "Codex: Success=" + c.Success + " Title=" + c.ProviderTitle +
+                    " Weekly=" + QuotaService.FormatPct(c.WeeklyRemainingPct) +
+                    " 5h=" + QuotaService.FormatPct(c.FiveHourRemainingPct) +
+                    " Reset=" + QuotaService.FormatResetCountdown(c.WeeklyResetUtc) +
+                    " Err=" + (c.ErrorMessage ?? "") + Environment.NewLine +
+                    "Antigravity: Success=" + a.Success + " Title=" + a.ProviderTitle +
+                    " Weekly=" + QuotaService.FormatPct(a.WeeklyRemainingPct) +
+                    " 5h=" + QuotaService.FormatPct(a.FiveHourRemainingPct) +
+                    " 3PWeekly=" + QuotaService.FormatPct(a.SecondaryWeeklyRemainingPct) +
+                    " Reset=" + QuotaService.FormatResetCountdown(a.WeeklyResetUtc) +
+                    " Err=" + (a.ErrorMessage ?? "");
+                File.WriteAllText(Path.Combine(Path.GetTempPath(), "illuminate_quota_check.txt"), report, Encoding.UTF8);
+                return;
+            }
+
             try { NativeMethods.SetProcessDPIAware(); } catch { }
 
             WM_SHOWME = NativeMethods.RegisterWindowMessage("WM_ILLUMINATE_APP_SHOWME");

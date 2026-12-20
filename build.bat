@@ -24,6 +24,7 @@ echo [2/2] Building dist\Illuminate.exe...
     /r:System.Drawing.dll ^
     /r:System.Windows.Forms.dll ^
     /r:System.Management.dll ^
+    /r:System.Web.Extensions.dll ^
     "src\Illuminate.cs"
 
 if errorlevel 1 (
